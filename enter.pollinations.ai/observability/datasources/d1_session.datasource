@@ -1,0 +1,21 @@
+TOKEN tinybird_read READ
+TOKEN tinybird_d1_append APPEND
+
+DESCRIPTION >
+    Four-hour snapshots of D1 session table (no tokens/IPs)
+
+SCHEMA >
+    `snapshot_rows` UInt32 `json:$.snapshot_rows`,
+    `id` String `json:$.id`,
+    `expires_at` Int64 `json:$.expires_at`,
+    `created_at` Nullable(Int64) `json:$.created_at`,
+    `updated_at` Nullable(Int64) `json:$.updated_at`,
+    `user_agent` Nullable(String) `json:$.user_agent`,
+    `user_id` String `json:$.user_id`,
+    `impersonated_by` Nullable(String) `json:$.impersonated_by`,
+    `synced_at` DateTime `json:$.synced_at`
+
+ENGINE "MergeTree"
+ENGINE_PARTITION_KEY "toDate(synced_at)"
+ENGINE_SORTING_KEY "synced_at, id"
+ENGINE_TTL "synced_at + toIntervalHour(48)"

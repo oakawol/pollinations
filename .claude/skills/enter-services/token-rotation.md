@@ -1,0 +1,152 @@
+# Internal token rotation
+
+Follow [Secret Mutation Safety](../../../AGENTS.md#secret-mutation-safety).
+Get separate approval for each named credential, operation and environment
+before changing a value, editing SOPS or opening a secret-change PR. Include
+the rollout, verification and rollback plan. Never print credentials.
+
+## Find the consumers
+
+Check both the encrypted key names and the workflow or service that reads
+them. Matching names alone don't prove two values are the same.
+
+| Token | Where to check |
+|---|---|
+| `PLN_ENTER_TOKEN` | Enter and Gen SOPS, Enter admin routes and their callers |
+| `PLN_GPU_TOKEN` | Gen and Enter SOPS and the [GPU workers](#gpu-workers) |
+| `TINYBIRD_INGEST_TOKEN` | Enter, Gen and Media SOPS |
+| `TINYBIRD_READ_TOKEN` | Enter, KPI and Observability SOPS, GitHub Actions readers |
+
+For the two internal `PLN_*` tokens, generate a fresh 32-byte random value
+privately. Coordinate both sides so receivers accept the new value before
+callers switch. Check for authentication failures after the switch.
+
+### Tinybird
+
+| Consumer | Tinybird token | Where the consumer gets it |
+|---|---|---|
+| Cloudflare, GitHub and Search Console traffic | `tinybird_traffic_append` | GitHub `TINYBIRD_TRAFFIC_APPEND_TOKEN` |
+| App catalog | `tinybird_catalog_append` | GitHub `TINYBIRD_CATALOG_APPEND_TOKEN` |
+| D1 snapshots | `tinybird_d1_append` | GitHub `TINYBIRD_D1_APPEND_TOKEN` |
+| Community leaderboards | `tinybird_leaderboards_read` | GitHub environment `community-leaderboards` → `TINYBIRD_LEADERBOARDS_READ_TOKEN` |
+| Infra Watch incidents | `infra_watch_append` | Infra Watch SOPS → `TINYBIRD_INFRA_WATCH_APPEND_TOKEN` |
+| [Economics uploads](../economics-provider-collection/SKILL.md) | `operations_ingest` | Economics ingest SOPS → `TINYBIRD_PROD_INGEST_TOKEN` (production) or `TINYBIRD_OPS_INGEST_TOKEN` (staging) |
+
+The three traffic workflows still pass their append token to the scripts as
+`TINYBIRD_SYNC_TOKEN`. The GitHub secret of that name was retired. Do not
+recreate it or give a sync job an admin token.
+
+1. Verify the workspace, token ID and grants before rotating. Use an explicit
+   workspace credential with the required permissions. For grant changes, follow the
+   [Tinybird deployment guide](../tinybird-deploy/SKILL.md). Verify staging
+   (`pollinations_enter_staging`) before production (`pollinations_enter`).
+2. Add and verify a scoped replacement while the old token works. An
+   [in-place refresh](https://www.tinybird.co/docs/api-reference/token-api)
+   invalidates the old value immediately. Stop if overlap is impossible and
+   get explicit approval for that cutover and its recovery plan.
+3. Update each approved consumer. Use the Worker steps below for SOPS-backed
+   Workers. Verify reads on the intended endpoint and check the next normal
+   writer run for successful ingestion. Revoke the old token only after all
+   consumers pass and revocation is separately approved.
+
+Tinybird documents the [workspace admin token as the JWT signing key](https://www.tinybird.co/docs/forward/core-concepts/jwt).
+The name `tinybird_sync` alone doesn't identify the signer. If invalidating
+JWTs is the goal, confirm the signer and test an old JWT against a protected
+endpoint using a Bearer header. Verify that the request is denied.
+
+## Deploy production Worker secrets
+
+1. Edit the approved SOPS entries and review the encrypted diff in a PR to
+   `main`. Follow [Sync Production](../sync-production/SKILL.md) for a separate
+   `main` → `production` PR. Review the full promotion diff before merge.
+2. Check GitHub Actions for the promoted commit. Only sync production
+   secrets from `production`. If path filters skipped the target, dispatch
+   the matching workflow from that branch for just that target.
+   - [Deploy / Cloudflare production](../../../.github/workflows/deploy-cloudflare-production.yml)
+     automatically reapplies each service's secrets after every Enter, Gen
+     or Media deployment. For manual runs, select the target with `service`.
+   - [Deploy / Applications](../../../.github/workflows/deploy-applications.yml)
+     installs Infra Watch secrets. Select `app` = `operations/monitoring/infra-watch`.
+     The Cloudflare production job for Infra Watch preserves existing secrets.
+3. Verify the secret upload step, active Worker version and required bindings.
+   For Enter, Gen or Media, run `wrangler secret list --env production`
+   from the service directory to check secret names. This cannot verify
+   their values. Test each affected service before requesting revocation
+   of the previous credential.
+
+If CI fails, stop and report the failed step. Never push directly to
+`production` or patch a production Worker or its secrets locally.
+
+## GPU workers
+
+Check the [current fleet](../../../operations/infrastructure/gpu/GPU_INSTANCES.md)
+and confirm each host before changing `PLN_GPU_TOKEN`.
+
+Gen and the GPU workers each send the first comma-separated value of
+`PLN_GPU_TOKEN` and accept any of them, so rotate with an overlap instead of a
+timed cutover:
+
+1. Gen: set `OLD,NEW` in its SOPS files; promote and deploy. Gen still sends `OLD`.
+2. Each GPU worker: set `NEW,OLD` and restart, one at a time. Heartbeats now
+   send `NEW`; requests with `OLD` still pass. A worker with one instance
+   still fails requests while it reloads its model, so restart it at low traffic.
+3. Gen: set `NEW`; promote and deploy.
+4. Each GPU worker: `NEW`, at its next restart. Until then it still accepts `OLD`.
+
+`verify-vast.sh` and `benchmark-vast.py` send the whole value, so run them
+only with a single token.
+
+## SOPS recipient rotation
+
+Recipients are age public keys declared per path in `.sops.yaml`
+`creation_rules` — there is no separate role registry; that file is the source
+of truth. A `creation_rules` `path_regex` matches the file sops **reads**,
+not where the output goes: `sops -e plaintext.json > secrets/env.json` fails
+with "no matching creation rules found". Either copy to the final path first
+and encrypt in place (`sops -e -i secrets/env.json`), or pass
+`--filename-override <target-path>`. Economics secrets (`operations/dashboards/economics/**/secrets/*`) encrypt to
+a single dedicated age key; the repo-wide worker/CI secrets (`*.vars.json`,
+`env.json`) encrypt to the team key set. Rotating a recipient means changing the
+`age:` list on the relevant `creation_rules` entry, as a two-phase,
+overlap-window operation — never a single swap:
+
+1. **Add** the new age public key to that path's `age:` list in `.sops.yaml`,
+   `sops updatekeys` every file the rule matches, and merge. The old key stays
+   valid.
+2. **Verify** the new key decrypts without printing any secret — e.g.
+   `sops exec-env <file> 'true'` using only the new private key.
+3. **Remove** the old key from `.sops.yaml`, `sops updatekeys` again, merge.
+
+Never drop a key other files or people still depend on to rotate one holder —
+check which `creation_rules` paths share it first. Confirm `.sops.yaml` matches
+the recipients actually on each file before rotating; drifted recipient sets
+have caused a real regression here before.
+
+## Manual-only providers (no rotation automation)
+
+| Provider | Env var(s) | Used by | SOPS file(s) |
+|---|---|---|---|
+| Alibaba (DashScope) | `DASHSCOPE_API_KEY` | image + text (Wan image, Qwen text) | `gen.pollinations.ai/secrets/{dev,staging,prod}.vars.json` |
+| AssemblyAI | `ASSEMBLYAI_API_KEY` | gen worker (speech-to-text) | `gen.pollinations.ai/secrets/{dev,staging,prod}.vars.json` |
+| ByteDance | `BYTEDANCE_API_KEY` | image (SeedEdit, Seedream) | `gen.pollinations.ai/secrets/{dev,staging,prod}.vars.json` |
+| Pruna | `PRUNA_API_KEY` | image (Pruna-optimised models) | `gen.pollinations.ai/secrets/{dev,staging,prod}.vars.json` |
+| OVHcloud | `OVHCLOUD_API_KEY` | text (OVH AI) + enter worker (audio fallback) | `gen.pollinations.ai/secrets/{dev,staging,prod}.vars.json`, `enter.pollinations.ai/secrets/{dev,staging,prod}.vars.json` |
+
+Create and verify the replacement in the provider dashboard, then follow
+[Deploy production Worker secrets](#deploy-production-worker-secrets).
+Keep the old key valid until live checks pass and revocation is approved.
+
+### Deferred rotations
+
+- `BETTER_AUTH_SECRET` — needs a `secrets: []` multi-secret array in Better
+  Auth config first; rotating now invalidates every user session.
+- `STRIPE_WEBHOOK_SECRET` — needs a dual-secret verifier in
+  `stripe-webhooks.ts` first.
+
+## Rollback
+
+Stop the rollout and identify which consumers switched. If the previous
+credential still works, get approval to restore only the affected encrypted
+entry through the same PR, promotion and Actions checks. Reverting Git
+cannot restore a revoked or refreshed credential. Get approval for a new
+replacement in that case.

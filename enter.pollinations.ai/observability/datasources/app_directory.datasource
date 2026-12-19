@@ -1,0 +1,36 @@
+TOKEN tinybird_read READ
+TOKEN tinybird_catalog_append APPEND
+
+DESCRIPTION >
+    Public app.json snapshots. Read current_app_directory for the latest complete catalog.
+
+SCHEMA >
+    `snapshot_id` UInt64 `json:$.snapshot_id`,
+    `snapshot_rows` UInt32 `json:$.snapshot_rows`,
+    `emoji` String `json:$.emoji`,
+    `name` String `json:$.name`,
+    `web_url` String `json:$.web_url`,
+    `screenshot_url` String `json:$.screenshot_url`,
+    `description` String `json:$.description`,
+    `language` String `json:$.language`,
+    `category` String `json:$.category`,
+    `platform` String `json:$.platform`,
+    `github_username` String `json:$.github_username`,
+    `github_user_id` String `json:$.github_user_id`,
+    `github_repository_url` String `json:$.github_repository_url`,
+    `github_repository_stars` String `json:$.github_repository_stars`,
+    `discord_username` String `json:$.discord_username`,
+    `other` String `json:$.other`,
+    `submitted_date` String `json:$.submitted_date`,
+    `issue_url` String `json:$.issue_url`,
+    `approved_date` String `json:$.approved_date`,
+    `byop` String `json:$.byop`,
+    `requests_24h` String `json:$.requests_24h`
+
+ENGINE "MergeTree"
+ENGINE_SORTING_KEY "github_user_id, category"
+ENGINE_TTL "toDateTime(intDiv(snapshot_id, 1000)) + toIntervalDay(30)"
+
+FORWARD_QUERY >
+    SELECT toUInt64(toUnixTimestamp(now())) * 1000 AS snapshot_id,
+           toUInt32(count() OVER ()) AS snapshot_rows, *

@@ -1,0 +1,23 @@
+TOKEN tinybird_read READ
+TOKEN tinybird_d1_append APPEND
+
+DESCRIPTION >
+    Four-hour snapshots of D1 account table (OAuth providers, no tokens/passwords)
+
+SCHEMA >
+    `snapshot_rows` UInt32 `json:$.snapshot_rows`,
+    `id` String `json:$.id`,
+    `account_id` String `json:$.account_id`,
+    `provider_id` String `json:$.provider_id`,
+    `user_id` String `json:$.user_id`,
+    `access_token_expires_at` Nullable(Int64) `json:$.access_token_expires_at`,
+    `refresh_token_expires_at` Nullable(Int64) `json:$.refresh_token_expires_at`,
+    `scope` Nullable(String) `json:$.scope`,
+    `created_at` Nullable(Int64) `json:$.created_at`,
+    `updated_at` Nullable(Int64) `json:$.updated_at`,
+    `synced_at` DateTime `json:$.synced_at`
+
+ENGINE "MergeTree"
+ENGINE_PARTITION_KEY "toDate(synced_at)"
+ENGINE_SORTING_KEY "synced_at, id"
+ENGINE_TTL "synced_at + toIntervalHour(48)"
